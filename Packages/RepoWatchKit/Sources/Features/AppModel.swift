@@ -114,6 +114,7 @@ public final class AppModel {
     public var debugInitialRepository: String?
 
     private let vault: TokenVault
+    private let graphQL: GraphQLClient
     private let engine: SyncEngine
     private let scheduler: RefreshScheduler
     private let deviceFlow: DeviceFlowAuthenticator?
@@ -123,6 +124,7 @@ public final class AppModel {
     private let authorRules: SharedValue<AuthorRules>
     private let ignoredWorkflowEvents: SharedValue<Set<String>>
     private var signInTask: Task<Void, Never>?
+    private var tokenCheckTask: Task<Void, Never>?
     private var eventsTask: Task<Void, Never>?
     private var systemEvents: SystemEventsMonitor?
     private let logger = Logger(subsystem: "de.pmoscode.repowatch", category: "AppModel")
@@ -151,6 +153,7 @@ public final class AppModel {
         vault = TokenVault(store: configuration.tokenStore, environmentToken: configuration.environmentToken)
         let transport = HTTPTransport(tokenProvider: vault)
         let graphQL = GraphQLClient(transport: transport)
+        self.graphQL = graphQL
         let rest = RESTClient(transport: transport)
         engine = SyncEngine(
             client: graphQL,
@@ -295,6 +298,8 @@ public final class AppModel {
     /// Löscht Token, Cache und „Gesehen“-Stand (Konzept 11).
     public func signOut(message: String? = nil) {
         signInTask?.cancel()
+        tokenCheckTask?.cancel()
+        tokenCheckTask = nil
         syncState = nil
         isSyncing = false
         lastError = nil
@@ -485,6 +490,41 @@ public final class AppModel {
         Task { await scheduler.trigger(.wake) }
     }
 
+    /// Prüft nach einem 401 mit `viewer { login }`, ob das Token wirklich ungültig ist.
+    /// Abgemeldet wird nur, wenn GitHub es bei zwei Prüfungen im Abstand ablehnt.
+    private func verifyTokenAfterUnauthorized() {
+        guard tokenCheckTask == nil else { return }
+        logger.error("Sync bekam 401, prüfe Token")
+        tokenCheckTask = Task { [weak self, graphQL] in
+            var rejections = 0
+            for attempt in 1...Self.tokenCheckAttempts {
+                if attempt > 1 { try? await Task.sleep(for: Self.tokenCheckDelay) }
+                guard !Task.isCancelled else { return }
+                do {
+                    _ = try await graphQL.viewerLogin()
+                    break
+                } catch GitHubAPIError.unauthorized {
+                    rejections += 1
+                } catch {
+                    // Offline o. ä.: nichts entscheiden, der Scheduler versucht es weiter.
+                    break
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            tokenCheckTask = nil
+            if rejections >= Self.tokenCheckAttempts {
+                logger.error("Token bei Prüfung abgelehnt, melde ab")
+                signOut(message: String(localized: "GitHub hat das Token nicht mehr akzeptiert. Bitte neu anmelden."))
+            } else {
+                logger.info("Token ist gültig, 401 war vorübergehend")
+                lastError = GitHubAPIError.unauthorized.localizedDescription
+            }
+        }
+    }
+
+    static let tokenCheckAttempts = 2
+    static let tokenCheckDelay: Duration = .seconds(10)
+
     private func handle(_ event: SyncEvent) {
         guard isSignedIn else { return }
         switch event {
@@ -499,9 +539,12 @@ public final class AppModel {
             if case .signedIn(let login, let kind) = auth, login != outcome.state.viewerLogin, !outcome.state.viewerLogin.isEmpty {
                 auth = .signedIn(login: outcome.state.viewerLogin, kind: kind)
             }
-        case .failed(.unauthorized, _):
-            logger.error("Token abgelehnt, melde ab")
-            signOut(message: String(localized: "GitHub hat das Token nicht mehr akzeptiert. Bitte neu anmelden."))
+        case .failed(.unauthorized, let retryAt):
+            // GitHub liefert gelegentlich ein vereinzeltes 401, obwohl das Token gültig ist
+            // (OAuth-App-Tokens laufen nicht ab). Erst prüfen, dann ggf. abmelden.
+            isSyncing = false
+            nextRetryAt = retryAt
+            verifyTokenAfterUnauthorized()
         case .failed(let error, let retryAt):
             isSyncing = false
             lastError = error.localizedDescription
