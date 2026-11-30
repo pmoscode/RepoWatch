@@ -125,6 +125,8 @@ public final class AppModel {
     private let ignoredWorkflowEvents: SharedValue<Set<String>>
     private var signInTask: Task<Void, Never>?
     private var tokenCheckTask: Task<Void, Never>?
+    /// Zwischen `willSleep` und dem Aufwachen der Bildschirme (umfasst DarkWake/Power Nap).
+    private var isSystemAsleep = false
     private var eventsTask: Task<Void, Never>?
     private var systemEvents: SystemEventsMonitor?
     private let logger = Logger(subsystem: "de.pmoscode.repowatch", category: "AppModel")
@@ -185,9 +187,10 @@ public final class AppModel {
                 self?.handle(event)
             }
         }
-        systemEvents = SystemEventsMonitor { [weak self] in
-            self?.systemDidWake()
-        }
+        systemEvents = SystemEventsMonitor(
+            onSleep: { [weak self] in self?.systemWillSleep() },
+            onWake: { [weak self] in self?.systemDidWake() }
+        )
     }
 
     /// Repo, das die Oberfläche anzeigen soll (z. B. aus einem Modul-Reiter heraus).
@@ -485,15 +488,31 @@ public final class AppModel {
         return MenuBarIndicator(count: count, showsNewDot: showsNew, showsAlarm: alarm)
     }
 
+    /// Vor dem Ruhezustand: Syncs anhalten und eine laufende Token-Prüfung abbrechen,
+    /// damit sie nicht im DarkWake (Power Nap) zu Ende läuft und abmeldet.
+    private func systemWillSleep() {
+        isSystemAsleep = true
+        tokenCheckTask?.cancel()
+        tokenCheckTask = nil
+        Task { await scheduler.pause() }
+    }
+
     private func systemDidWake() {
+        isSystemAsleep = false
         guard isSignedIn else { return }
-        Task { await scheduler.trigger(.wake) }
+        Task { await scheduler.resume(with: .wake) }
     }
 
     /// Prüft nach einem 401 mit `viewer { login }`, ob das Token wirklich ungültig ist.
     /// Abgemeldet wird nur, wenn GitHub es bei zwei Prüfungen im Abstand ablehnt.
     private func verifyTokenAfterUnauthorized() {
         guard tokenCheckTask == nil else { return }
+        guard !isSystemAsleep else {
+            // Im Ruhezustand nichts entscheiden; nach dem Aufwachen synct der Scheduler erneut.
+            logger.error("Sync bekam 401 im Ruhezustand, prüfe nach dem Aufwachen")
+            lastError = GitHubAPIError.unauthorized.localizedDescription
+            return
+        }
         logger.error("Sync bekam 401, prüfe Token")
         tokenCheckTask = Task { [weak self, graphQL] in
             var rejections = 0

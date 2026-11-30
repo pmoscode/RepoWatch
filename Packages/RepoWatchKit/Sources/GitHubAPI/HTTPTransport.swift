@@ -1,5 +1,6 @@
 import Domain
 import Foundation
+import os
 
 /// Liefert das aktuelle Zugriffstoken. Umsetzungen liegen im Target `Auth`.
 public protocol TokenProviding: Sendable {
@@ -143,6 +144,11 @@ public actor HTTPTransport {
                 return (data, response)
 
             case 401:
+                // GitHubs Begründung („Bad credentials“ vs. „Requires authentication“) und die
+                // Request-ID loggen, um vereinzelte 401er später zuordnen zu können.
+                let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message ?? "–"
+                let requestID = response.value(forHTTPHeaderField: "x-github-request-id") ?? "–"
+                Self.logger.error("HTTP 401 für \(request.url?.path ?? "?", privacy: .public): \(message, privacy: .public), Request-ID \(requestID, privacy: .public)")
                 throw GitHubAPIError.unauthorized
 
             case 403, 429:
@@ -202,6 +208,12 @@ public actor HTTPTransport {
         } else {
             waiting.removeFirst().resume()
         }
+    }
+
+    private static let logger = Logger(subsystem: "de.pmoscode.repowatch", category: "HTTPTransport")
+
+    private struct ErrorBody: Decodable {
+        let message: String?
     }
 
     // MARK: Rate-Limit-Header

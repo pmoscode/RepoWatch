@@ -30,6 +30,8 @@ public actor RefreshScheduler {
     private var consecutiveFailures = 0
     private var notBefore: Date?
     private var rateLimitedUntil: Date?
+    /// Im Ruhezustand (auch Power Nap/DarkWake) wird nicht synchronisiert.
+    private var isPaused = false
     private let logger = Logger(subsystem: "de.pmoscode.repowatch", category: "RefreshScheduler")
 
     /// Längste Pause zwischen zwei Prüfungen; fängt auch Uhrsprünge (Ruhezustand) ab.
@@ -72,6 +74,22 @@ public actor RefreshScheduler {
         deferredTrigger = nil
     }
 
+    /// Hält Syncs an, z. B. vor dem Ruhezustand. Im DarkWake (Power Nap) soll die App nicht
+    /// mit GitHub sprechen: Dort kamen sporadisch 401er, die zur Abmeldung führten.
+    public func pause() {
+        guard !isPaused else { return }
+        logger.info("Pausiert")
+        isPaused = true
+        sleepTask?.cancel()
+    }
+
+    /// Nimmt Syncs wieder auf und führt den Auslöser aus.
+    public func resume(with trigger: RefreshTrigger) {
+        if isPaused { logger.info("Fortgesetzt") }
+        isPaused = false
+        self.trigger(trigger)
+    }
+
     /// Weckt den Scheduler auf, z. B. beim Öffnen des Panels oder nach dem Ruhezustand.
     public func trigger(_ trigger: RefreshTrigger) {
         logger.info("Auslöser: \(String(describing: trigger), privacy: .public)")
@@ -97,6 +115,11 @@ public actor RefreshScheduler {
 
     private func run() async {
         while !Task.isCancelled {
+            if isPaused {
+                // Auslöser bleiben liegen und laufen nach `resume`.
+                await idle(for: .seconds(Self.maximumIdle), ignoringTriggers: true)
+                continue
+            }
             // Auslöser übernehmen, BEVOR irgendwo gewartet wird: Was während eines `await` eintrifft,
             // bleibt in `pendingTriggers` und weckt die nächste Runde (Actor-Reentrancy).
             let consumed = pendingTriggers + (deferredTrigger.map { [$0] } ?? [])
@@ -159,8 +182,8 @@ public actor RefreshScheduler {
         }
     }
 
-    private func idle(for duration: Duration) async {
-        guard pendingTriggers.isEmpty else { return }
+    private func idle(for duration: Duration, ignoringTriggers: Bool = false) async {
+        guard ignoringTriggers || pendingTriggers.isEmpty else { return }
         let task = Task { [sleep] in try await sleep(duration) }
         sleepTask = task
         _ = try? await task.value

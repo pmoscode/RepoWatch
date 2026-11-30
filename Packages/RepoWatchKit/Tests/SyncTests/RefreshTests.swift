@@ -154,4 +154,26 @@ struct RefreshSchedulerTests {
         #expect(retryAt > Date())
         await scheduler.stop()
     }
+
+    @Test("Pausiert (Ruhezustand): Auslöser warten bis zum Fortsetzen")
+    func pauseHoldsTriggersUntilResume() async throws {
+        let github = FakeGitHub(repos: [FakeGitHub.Repo(id: "R1", name: "o/eins")])
+        let (scheduler, _) = try makeScheduler(github)
+        var events = scheduler.events.makeAsyncIterator()
+
+        await scheduler.start()
+        _ = await nextEvent(&events)
+        guard case .finished = await nextEvent(&events) else { Issue.record("kein Ende"); return }
+
+        await scheduler.pause()
+        await scheduler.trigger(.manual)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(github.state.value.inventoryRequests == 1)
+
+        await scheduler.resume(with: .wake)
+        guard case .started = await nextEvent(&events) else { Issue.record("kein Start nach Fortsetzen"); return }
+        guard case .finished = await nextEvent(&events) else { Issue.record("kein Ende nach Fortsetzen"); return }
+        #expect(github.state.value.inventoryRequests == 2)
+        await scheduler.stop()
+    }
 }
