@@ -200,4 +200,43 @@ struct SyncFilterTests {
         #expect(!filter.includes(.fixture(id: "4", name: "alte-org/x")))
         #expect(!filter.includes(.fixture(id: "5", name: "me/TEST-1")))
     }
+
+    @Test("Events-Probe: nur Repos mit Event nach dem letzten Abruf; Fehler und Archiv zählen nicht")
+    func activityProbe() async throws {
+        let github = FakeGitHub(repos: [FakeGitHub.Repo(id: "R1", name: "o/eins"), FakeGitHub.Repo(id: "R2", name: "o/zwei")])
+        let engine = try makeEngine(github)
+        _ = try await engine.sync(full)
+        let fetchedAt = try #require(await engine.currentState.repositories.first?.detailsFetchedAt)
+
+        github.update {
+            $0.latestEvents["o/eins"] = fetchedAt.addingTimeInterval(-3_600)
+            $0.latestEvents["o/zwei"] = fetchedAt.addingTimeInterval(5)
+        }
+        let first = await engine.probeActivity()
+        #expect(first.changedIDs == ["R2"])
+        #expect(first.requests == 2)
+
+        // Unverändert: 304 aus dem ETag-Cache, Ergebnis bleibt gleich (die Probe ist zustandslos).
+        let second = await engine.probeActivity()
+        #expect(second.changedIDs == ["R2"])
+        #expect(second.notModified == 2)
+
+        // Repo verschwindet bei GitHub (404): wird gezählt, nicht gemeldet.
+        github.update { $0.repos.removeAll { $0.id == "R2" } }
+        let third = await engine.probeActivity()
+        #expect(third.changedIDs.isEmpty)
+        #expect(third.failures == 1)
+    }
+
+    @Test("Events-Probe überspringt archivierte, nie abgefragte und fehlerhafte Repos")
+    func activityProbeCandidates() {
+        let now = Date()
+        let repositories = [
+            RepoSnapshot(meta: .fixture(id: "ok", name: "o/ok"), detailsFetchedAt: now),
+            RepoSnapshot(meta: .fixture(id: "archiv", name: "o/archiv", isArchived: true), detailsFetchedAt: now),
+            RepoSnapshot(meta: .fixture(id: "nie", name: "o/nie")),
+            RepoSnapshot(meta: .fixture(id: "fehler", name: "o/fehler"), detailsFetchedAt: now, lastDetailError: "x"),
+        ]
+        #expect(ActivityProbe.candidates(in: repositories).map(\.id) == ["ok"])
+    }
 }

@@ -73,6 +73,13 @@ public actor SyncEngine {
 
     public var currentState: SyncState { state }
 
+    /// Repos, deren neuestes Event jünger ist als ihre Details (siehe `ActivityProbe`).
+    func probeActivity() async -> ActivityProbe.Result {
+        let result = await ActivityProbe(rest: rest).check(state.repositories)
+        logger.debug("Events-Signal: \(result.changedIDs.count) geändert, \(result.requests) Anfragen (davon 304: \(result.notModified)), Fehler \(result.failures)")
+        return result
+    }
+
     // MARK: Cache
 
     /// Lädt den gespeicherten Stand, damit die UI sofort etwas zeigt. Gibt `nil` zurück, wenn nichts da ist.

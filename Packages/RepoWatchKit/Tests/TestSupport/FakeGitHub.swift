@@ -38,6 +38,10 @@ public final class FakeGitHub: Sendable {
         public var detailBatchSizes: [Int] = []
         public var inventoryRequests = 0
         public var restStatuses: [Int] = []
+        /// Zeitpunkt des neuesten Events je Repo-Name für `GET /repos/{name}/events`; fehlt = keine Events.
+        public var latestEvents: [String: Date] = [:]
+        /// Status je Events-Anfrage (200 oder 304).
+        public var eventStatuses: [Int] = []
     }
 
     public let state: Locked<State>
@@ -74,6 +78,10 @@ public final class FakeGitHub: Sendable {
         }
         if path.hasSuffix("/extra") {
             return extra(request, state: state)
+        }
+        if path.hasPrefix("/repos/"), path.hasSuffix("/events") {
+            let name = String(path.dropFirst("/repos/".count).dropLast("/events".count))
+            return events(request, name: name, state: state)
         }
         return (.make(404, for: request), Data())
     }
@@ -140,5 +148,20 @@ public final class FakeGitHub: Sendable {
         state.withLock { $0.restStatuses.append(200) }
         let body = try! JSONSerialization.data(withJSONObject: ["value": snapshot.extraValue])
         return (.make(200, for: request, headers: ["ETag": snapshot.extraETag]), body)
+    }
+
+    private static func events(_ request: URLRequest, name: String, state: Locked<State>) -> (HTTPURLResponse, Data) {
+        guard state.value.repos.contains(where: { $0.name == name }) else {
+            return (.make(404, for: request), Data())
+        }
+        let latest = state.value.latestEvents[name]
+        let etag = #"W/"\#(latest.map { String($0.timeIntervalSince1970) } ?? "leer")""#
+        if request.value(forHTTPHeaderField: "If-None-Match") == etag {
+            state.withLock { $0.eventStatuses.append(304) }
+            return (.make(304, for: request), Data())
+        }
+        state.withLock { $0.eventStatuses.append(200) }
+        let events: [[String: Any]] = latest.map { [["id": "1", "type": "IssuesEvent", "created_at": iso($0)]] } ?? []
+        return (.make(200, for: request, headers: ["ETag": etag]), try! JSONSerialization.data(withJSONObject: events))
     }
 }

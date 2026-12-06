@@ -32,6 +32,8 @@ public actor RefreshScheduler {
     private var rateLimitedUntil: Date?
     /// Im Ruhezustand (auch Power Nap/DarkWake) wird nicht synchronisiert.
     private var isPaused = false
+    /// Nächste Events-Prüfung; vorher entscheidet allein der Planer.
+    private var nextActivityCheckAt = Date.distantPast
     private let logger = Logger(subsystem: "de.pmoscode.repowatch", category: "RefreshScheduler")
 
     /// Längste Pause zwischen zwei Prüfungen; fängt auch Uhrsprünge (Ruhezustand) ab.
@@ -149,9 +151,28 @@ public actor RefreshScheduler {
             if trigger != .timer {
                 logger.info("Auslöser \(String(describing: trigger), privacy: .public): nichts fällig")
             }
-            let wakeAt = planner.nextDueDate(for: state, now: current)
+            if let changed = await checkActivityIfDue(now: current), !changed.isEmpty {
+                logger.info("Events-Signal: \(changed.count) Repos mit neuer Aktivität")
+                await execute(SyncPlan(inventory: false, repositoryIDs: changed))
+                continue
+            }
+            var wakeAt = planner.nextDueDate(for: state, now: current)
+            if planner.policy.activityPollInterval > 0 {
+                wakeAt = min(wakeAt, nextActivityCheckAt)
+            }
             await idle(for: .seconds(min(max(wakeAt.timeIntervalSince(current), 1), Self.maximumIdle)))
         }
+    }
+
+    /// Fragt die Events ab, wenn die Prüfung fällig ist. `nil` = nicht geprüft.
+    private func checkActivityIfDue(now current: Date) async -> Set<String>? {
+        let interval = planner.policy.activityPollInterval
+        guard interval > 0, current >= nextActivityCheckAt else { return nil }
+        nextActivityCheckAt = current.addingTimeInterval(interval)
+        let result = await engine.probeActivity()
+        // Während der Prüfung kann der Ruhezustand begonnen haben oder ein Auslöser gekommen sein.
+        guard !isPaused, !Task.isCancelled, pendingTriggers.isEmpty else { return nil }
+        return result.changedIDs
     }
 
     private func execute(_ plan: SyncPlan) async {

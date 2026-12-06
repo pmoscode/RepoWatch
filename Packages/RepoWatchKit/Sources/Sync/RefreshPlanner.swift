@@ -11,6 +11,9 @@ public struct RefreshPolicy: Sendable, Equatable {
     public var panelOpenStaleness: TimeInterval = 60
     /// Push oder Änderung innerhalb dieses Zeitraums → aktiv.
     public var activeWindow: TimeInterval = 7 * 86_400
+    /// Abstand der Events-Prüfung (`ActivityProbe`); `0` schaltet sie ab. GitHub empfiehlt
+    /// für die Events-API höchstens alle 60 s (`X-Poll-Interval`).
+    public var activityPollInterval: TimeInterval = 60
 
     public init() {}
 

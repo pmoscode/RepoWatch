@@ -82,7 +82,7 @@ struct RefreshPlannerTests {
 
 @Suite("Refresh-Scheduler", .timeLimit(.minutes(1)))
 struct RefreshSchedulerTests {
-    private func makeScheduler(_ github: FakeGitHub) throws -> (RefreshScheduler, SyncEngine) {
+    private func makeScheduler(_ github: FakeGitHub, policy: RefreshPolicy = .default) throws -> (RefreshScheduler, SyncEngine) {
         let transport = HTTPTransport(tokenProvider: StaticTokenProvider("t"), session: github.session, retryPolicy: .none)
         let engine = SyncEngine(
             client: GraphQLClient(transport: transport, endpoint: github.graphQLEndpoint),
@@ -90,7 +90,10 @@ struct RefreshSchedulerTests {
             registry: try ModuleRegistry([AnyInsightModule(CountModule())])
         )
         // Kurze echte Pausen, damit die Schleife nicht leer dreht.
-        let scheduler = RefreshScheduler(engine: engine, sleep: { _ in try await Task.sleep(for: .milliseconds(20)) })
+        let scheduler = RefreshScheduler(
+            engine: engine, planner: RefreshPlanner(policy: policy),
+            sleep: { _ in try await Task.sleep(for: .milliseconds(20)) }
+        )
         return (scheduler, engine)
     }
 
@@ -174,6 +177,36 @@ struct RefreshSchedulerTests {
         guard case .started = await nextEvent(&events) else { Issue.record("kein Start nach Fortsetzen"); return }
         guard case .finished = await nextEvent(&events) else { Issue.record("kein Ende nach Fortsetzen"); return }
         #expect(github.state.value.inventoryRequests == 2)
+        await scheduler.stop()
+    }
+
+    @Test("Events-Signal: neues Event lädt nur dieses Repo, ohne Bestand")
+    func activitySignalRefreshesChangedRepository() async throws {
+        let github = FakeGitHub(repos: [
+            FakeGitHub.Repo(id: "R1", name: "o/eins", openIssues: 1),
+            FakeGitHub.Repo(id: "R2", name: "o/zwei", openIssues: 1),
+        ])
+        var policy = RefreshPolicy()
+        policy.activityPollInterval = 0.05
+        let (scheduler, _) = try makeScheduler(github, policy: policy)
+        var events = scheduler.events.makeAsyncIterator()
+
+        await scheduler.start()
+        _ = await nextEvent(&events)
+        guard case .finished = await nextEvent(&events) else { Issue.record("kein Ende"); return }
+
+        // Neues Issue in einem ruhenden Repo: pushedAt/updatedAt bleiben gleich, nur ein Event kommt dazu.
+        github.update {
+            $0.repos[1].openIssues = 2
+            $0.latestEvents["o/zwei"] = Date().addingTimeInterval(2)
+        }
+        guard case .started(let plan) = await nextEvent(&events) else { Issue.record("kein Start"); return }
+        #expect(!plan.inventory)
+        #expect(plan.repositoryIDs == ["R2"])
+        guard case .finished(let outcome) = await nextEvent(&events) else { Issue.record("kein Ende"); return }
+        let zwei = outcome.state.repositories.first { $0.id == "R2" }
+        #expect(zwei?.payload(CountPayload.self, for: CountModule.id)?.openIssues == 2)
+        #expect(github.state.value.inventoryRequests == 1)
         await scheduler.stop()
     }
 }
