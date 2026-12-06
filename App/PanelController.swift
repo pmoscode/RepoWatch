@@ -18,6 +18,9 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// von `NSGlassEffectView` 0 × 0, deshalb wird über den Hosting-Controller gemessen.
     private let contentSize: (CGSize) -> CGSize
     private var outsideClickMonitor: Any?
+    /// Rahmen des Menüleisten-Symbols beim Öffnen. Ein Klick darauf schließt über `toggle`,
+    /// nicht über Fokusverlust; sonst schlösse der Mausdruck und das Loslassen öffnete wieder.
+    private var anchor: NSRect?
     private static let gap: CGFloat = 6
     private static let screenMargin: CGFloat = 8
 
@@ -66,6 +69,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func show(below anchor: NSRect) {
+        self.anchor = anchor
         position(below: anchor)
         panel.makeKeyAndOrderFront(nil)
         startOutsideClickMonitor()
@@ -87,6 +91,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     // MARK: NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
+        closeUnlessClickOnAnchor()
+    }
+
+    /// Schließt bei Fokusverlust oder Klick daneben, außer der Klick gilt dem Symbol selbst.
+    private func closeUnlessClickOnAnchor() {
+        if NSEvent.pressedMouseButtons != 0, let anchor, anchor.contains(NSEvent.mouseLocation) {
+            return
+        }
         close()
     }
 
@@ -113,7 +125,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor in self?.close() }
+            Task { @MainActor in self?.closeUnlessClickOnAnchor() }
         }
     }
 
