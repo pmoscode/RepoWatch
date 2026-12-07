@@ -17,11 +17,40 @@ public struct StoredToken: Codable, Sendable, Equatable {
     public let kind: Kind
     /// Login zum Zeitpunkt der Anmeldung; nur zur Anzeige.
     public let login: String?
+    /// Ablauf des Tokens. OAuth-Apps mit ablaufenden Tokens liefern nach 8 Stunden `401`;
+    /// `nil` heißt: läuft nicht ab (PAT, ältere OAuth-Tokens).
+    public let expiresAt: Date?
+    /// Damit holt die App ohne neue Anmeldung ein frisches Token. GitHub gibt bei jeder
+    /// Erneuerung ein neues aus; das alte ist danach ungültig.
+    public let refreshToken: String?
+    /// Ablauf des Refresh-Tokens (6 Monate ohne Nutzung).
+    public let refreshTokenExpiresAt: Date?
 
-    public init(value: String, kind: Kind, login: String?) {
+    public init(
+        value: String,
+        kind: Kind,
+        login: String?,
+        expiresAt: Date? = nil,
+        refreshToken: String? = nil,
+        refreshTokenExpiresAt: Date? = nil
+    ) {
         self.value = value
         self.kind = kind
         self.login = login
+        self.expiresAt = expiresAt
+        self.refreshToken = refreshToken
+        self.refreshTokenExpiresAt = refreshTokenExpiresAt
+    }
+
+    /// Lässt sich das Token erneuern? Nur mit Refresh-Token, das selbst noch gilt.
+    public func canRefresh(at now: Date) -> Bool {
+        guard refreshToken != nil else { return false }
+        return refreshTokenExpiresAt.map { $0 > now } ?? true
+    }
+
+    /// Läuft das Token innerhalb von `margin` ab (oder ist schon abgelaufen)?
+    public func expires(within margin: TimeInterval, at now: Date) -> Bool {
+        expiresAt.map { $0.timeIntervalSince(now) <= margin } ?? false
     }
 }
 

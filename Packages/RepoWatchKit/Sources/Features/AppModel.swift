@@ -152,7 +152,13 @@ public final class AppModel {
             registry.setEnabled(settings.isEnabled(module.id), for: module.id)
         }
 
-        vault = TokenVault(store: configuration.tokenStore, environmentToken: configuration.environmentToken)
+        let deviceFlow = configuration.oauthClientID.map { DeviceFlowAuthenticator(clientID: $0) }
+        self.deviceFlow = deviceFlow
+        vault = TokenVault(
+            store: configuration.tokenStore,
+            environmentToken: configuration.environmentToken,
+            refresher: deviceFlow
+        )
         let transport = HTTPTransport(tokenProvider: vault)
         let graphQL = GraphQLClient(transport: transport)
         self.graphQL = graphQL
@@ -168,7 +174,6 @@ public final class AppModel {
             engine: engine,
             planner: RefreshPlanner(policy: Self.policy(from: settings), favorites: Set(settings.favorites))
         )
-        deviceFlow = configuration.oauthClientID.map { DeviceFlowAuthenticator(clientID: $0) }
         oauthClientID = configuration.oauthClientID
         seenStore = configuration.seenStateStore
         seenState = (try? seenStore.load()) ?? SeenState()
@@ -240,7 +245,7 @@ public final class AppModel {
                 let authorization = try await deviceFlow.start()
                 auth = .awaitingDeviceConfirmation(authorization)
                 let token = try await deviceFlow.waitForToken(authorization)
-                try await completeSignIn(token: token, kind: .oauth)
+                try await completeSignIn(token: token.accessToken, kind: .oauth, oauth: token)
             } catch is CancellationError {
                 return
             } catch {
@@ -275,13 +280,21 @@ public final class AppModel {
     }
 
     /// Prüft das Token mit `viewer { login }`, speichert es und startet den Sync.
-    private func completeSignIn(token: String, kind: StoredToken.Kind) async throws {
+    private func completeSignIn(token: String, kind: StoredToken.Kind, oauth: OAuthToken? = nil) async throws {
         auth = .validating
         let probe = GraphQLClient(transport: HTTPTransport(tokenProvider: StaticTokenProvider(token), retryPolicy: .none))
         let login = try await probe.viewerLogin()
         try Task.checkCancellation()
-        try await vault.save(StoredToken(value: token, kind: kind, login: login))
-        logger.info("Angemeldet (\(kind.rawValue, privacy: .public))")
+        try await vault.save(StoredToken(
+            value: token,
+            kind: kind,
+            login: login,
+            expiresAt: oauth?.expiresAt,
+            refreshToken: oauth?.refreshToken,
+            refreshTokenExpiresAt: oauth?.refreshTokenExpiresAt
+        ))
+        let expiry = oauth?.expiresAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "nie"
+        logger.info("Angemeldet (\(kind.rawValue, privacy: .public)), Token läuft ab: \(expiry, privacy: .public), Refresh-Token: \(oauth?.refreshToken != nil, privacy: .public)")
         await engine.reset()
         syncState = nil
         auth = .signedIn(login: login, kind: kind)
@@ -559,8 +572,8 @@ public final class AppModel {
                 auth = .signedIn(login: outcome.state.viewerLogin, kind: kind)
             }
         case .failed(.unauthorized, let retryAt):
-            // GitHub liefert gelegentlich ein vereinzeltes 401, obwohl das Token gültig ist
-            // (OAuth-App-Tokens laufen nicht ab). Erst prüfen, dann ggf. abmelden.
+            // Ein abgelaufenes Token hat der Transport schon zu erneuern versucht. GitHub liefert
+            // aber auch vereinzelte 401er bei gültigem Token: erst prüfen, dann ggf. abmelden.
             isSyncing = false
             nextRetryAt = retryAt
             verifyTokenAfterUnauthorized()

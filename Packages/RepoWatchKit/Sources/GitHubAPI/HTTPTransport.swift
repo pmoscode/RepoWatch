@@ -5,6 +5,13 @@ import os
 /// Liefert das aktuelle Zugriffstoken. Umsetzungen liegen im Target `Auth`.
 public protocol TokenProviding: Sendable {
     func token() async throws -> String
+    /// GitHub hat `token` mit `401` abgelehnt. `true`, wenn jetzt ein anderes (erneuertes) Token
+    /// bereitsteht und die Anfrage einmal wiederholt werden soll.
+    func tokenRejected(_ token: String) async -> Bool
+}
+
+public extension TokenProviding {
+    func tokenRejected(_ token: String) async -> Bool { false }
 }
 
 /// Festes Token, z. B. um ein eingegebenes PAT vor dem Speichern zu prüfen.
@@ -98,7 +105,7 @@ public actor HTTPTransport {
         }
 
         var request = request
-        let token: String
+        var token: String
         do {
             token = try await tokenProvider.token()
         } catch {
@@ -108,6 +115,7 @@ public actor HTTPTransport {
         request.setValue("RepoWatch", forHTTPHeaderField: "User-Agent")
 
         var attempt = 0
+        var didRenewToken = false
         while true {
             attempt += 1
             try Task.checkCancellation()
@@ -144,6 +152,14 @@ public actor HTTPTransport {
                 return (data, response)
 
             case 401:
+                // Abgelaufenes Token: einmal erneuern lassen und die Anfrage wiederholen.
+                if !didRenewToken, await tokenProvider.tokenRejected(token),
+                   let renewed = try? await tokenProvider.token(), renewed != token {
+                    didRenewToken = true
+                    token = renewed
+                    request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
+                    continue
+                }
                 // GitHubs Begründung („Bad credentials“ vs. „Requires authentication“) und die
                 // Request-ID loggen, um vereinzelte 401er später zuordnen zu können.
                 let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.message ?? "–"

@@ -18,6 +18,26 @@ public struct DeviceAuthorization: Sendable, Equatable {
     }
 }
 
+/// Token aus dem Device Flow oder aus einer Erneuerung.
+public struct OAuthToken: Sendable, Equatable {
+    public let accessToken: String
+    public let expiresAt: Date?
+    public let refreshToken: String?
+    public let refreshTokenExpiresAt: Date?
+
+    public init(accessToken: String, expiresAt: Date? = nil, refreshToken: String? = nil, refreshTokenExpiresAt: Date? = nil) {
+        self.accessToken = accessToken
+        self.expiresAt = expiresAt
+        self.refreshToken = refreshToken
+        self.refreshTokenExpiresAt = refreshTokenExpiresAt
+    }
+}
+
+/// Erneuert ein abgelaufenes OAuth-Token.
+public protocol TokenRefreshing: Sendable {
+    func refresh(_ refreshToken: String) async throws -> OAuthToken
+}
+
 public enum DeviceFlowError: Error, Sendable, Equatable, LocalizedError {
     /// Der Code ist abgelaufen, bevor er bestätigt wurde.
     case expired
@@ -27,6 +47,8 @@ public enum DeviceFlowError: Error, Sendable, Equatable, LocalizedError {
     case disabledForApp
     /// Client-ID unbekannt oder falsch.
     case invalidClient
+    /// GitHub nimmt das Refresh-Token nicht (mehr) an: neu anmelden.
+    case refreshRejected
     case unexpected(String)
     case transport(String)
 
@@ -36,6 +58,7 @@ public enum DeviceFlowError: Error, Sendable, Equatable, LocalizedError {
         case .denied: String(localized: "Die Anmeldung wurde auf GitHub abgelehnt.")
         case .disabledForApp: String(localized: "In der OAuth-App ist der Device Flow nicht aktiviert.")
         case .invalidClient: String(localized: "Die Client-ID der OAuth-App ist ungültig.")
+        case .refreshRejected: String(localized: "Die Anmeldung ist abgelaufen. Bitte neu anmelden.")
         case .unexpected(let detail): String(localized: "Unerwartete Antwort von GitHub: \(detail)")
         case .transport(let detail): String(localized: "Netzwerkfehler: \(detail)")
         }
@@ -44,7 +67,7 @@ public enum DeviceFlowError: Error, Sendable, Equatable, LocalizedError {
 
 /// OAuth Device Flow (Konzept 5): Code anzeigen → Nutzer bestätigt im Browser → Token abholen.
 /// Kommt ohne Client-Secret aus; die Client-ID ist öffentlich.
-public struct DeviceFlowAuthenticator: Sendable {
+public struct DeviceFlowAuthenticator: TokenRefreshing {
     public static let defaultScopes = ["repo", "read:org"]
 
     private let clientID: String
@@ -96,7 +119,7 @@ public struct DeviceFlowAuthenticator: Sendable {
     }
 
     /// Schritt 2: Im vorgegebenen Abstand fragen, bis der Nutzer bestätigt hat. Abbrechbar über `Task.cancel()`.
-    public func waitForToken(_ authorization: DeviceAuthorization) async throws -> String {
+    public func waitForToken(_ authorization: DeviceAuthorization) async throws -> OAuthToken {
         var interval = authorization.interval
         while true {
             try Task.checkCancellation()
@@ -111,7 +134,7 @@ public struct DeviceFlowAuthenticator: Sendable {
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                 ]
             )
-            if let token = response.accessToken, !token.isEmpty {
+            if let token = makeToken(from: response) {
                 return token
             }
             switch response.error {
@@ -128,7 +151,42 @@ public struct DeviceFlowAuthenticator: Sendable {
         }
     }
 
+    /// Holt mit dem Refresh-Token ein neues Token. Für Tokens aus dem Device Flow braucht GitHub
+    /// dafür kein Client-Secret. Das alte Token und das alte Refresh-Token sind danach ungültig.
+    public func refresh(_ refreshToken: String) async throws -> OAuthToken {
+        let response: TokenResponse = try await post(
+            "login/oauth/access_token",
+            form: [
+                "client_id": clientID,
+                "grant_type": "refresh_token",
+                "refresh_token": refreshToken,
+            ]
+        )
+        if let token = makeToken(from: response) {
+            return token
+        }
+        switch response.error {
+        case "bad_refresh_token", "expired_token":
+            throw DeviceFlowError.refreshRejected
+        case let error?:
+            throw Self.map(error: error)
+        case nil:
+            throw DeviceFlowError.unexpected("weder Token noch Fehler")
+        }
+    }
+
     // MARK: Hilfen
+
+    private func makeToken(from response: TokenResponse) -> OAuthToken? {
+        guard let accessToken = response.accessToken, !accessToken.isEmpty else { return nil }
+        let issuedAt = now()
+        return OAuthToken(
+            accessToken: accessToken,
+            expiresAt: response.expiresIn.map { issuedAt.addingTimeInterval(TimeInterval($0)) },
+            refreshToken: response.refreshToken.flatMap { $0.isEmpty ? nil : $0 },
+            refreshTokenExpiresAt: response.refreshTokenExpiresIn.map { issuedAt.addingTimeInterval(TimeInterval($0)) }
+        )
+    }
 
     static func map(error: String) -> DeviceFlowError {
         switch error {
@@ -193,6 +251,9 @@ public struct DeviceFlowAuthenticator: Sendable {
 
     private struct TokenResponse: Decodable {
         let accessToken: String?
+        let expiresIn: Int?
+        let refreshToken: String?
+        let refreshTokenExpiresIn: Int?
         let error: String?
         let interval: Int?
     }

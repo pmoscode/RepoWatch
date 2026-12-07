@@ -106,6 +106,34 @@ struct HTTPTransportTests {
         }
     }
 
+    @Test("401: Token wird erneuert und die Anfrage einmal wiederholt")
+    func unauthorizedRenewsToken() async throws {
+        let provider = RenewingTokenProvider()
+        let authHeaders = Locked<[String]>([])
+        let (session, url) = MockURLProtocol.makeSession { request in
+            let header = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            authHeaders.withLock { $0.append(header) }
+            return (.make(header == "bearer neu" ? 200 : 401, for: request), Data("{}".utf8))
+        }
+        let transport = HTTPTransport(tokenProvider: provider, session: session, sleep: SleepRecorder().sleeper)
+        let (_, response) = try await transport.send(URLRequest(url: url))
+        #expect(response.statusCode == 200)
+        #expect(authHeaders.value == ["bearer alt", "bearer neu"])
+    }
+
+    @Test("401 nach Erneuerung: kein zweiter Versuch")
+    func unauthorizedAfterRenewal() async {
+        let provider = RenewingTokenProvider()
+        let calls = Locked(0)
+        let (session, url) = MockURLProtocol.makeSession { request in
+            calls.withLock { $0 += 1 }
+            return (.make(401, for: request), Data("{}".utf8))
+        }
+        let transport = HTTPTransport(tokenProvider: provider, session: session, sleep: SleepRecorder().sleeper)
+        await #expect(throws: GitHubAPIError.unauthorized) { _ = try await transport.send(URLRequest(url: url)) }
+        #expect(calls.value == 2)
+    }
+
     @Test("Ohne Netz: .offline ohne Wiederholung")
     func offline() async {
         let (transport, url, calls) = makeTransport(responses: [{ _ in throw URLError(.notConnectedToInternet) }])
@@ -147,5 +175,16 @@ struct HTTPTransportTests {
         #expect(policy.delay(afterAttempt: 2) == .seconds(2))
         #expect(policy.delay(afterAttempt: 3) == .seconds(4))
         #expect(policy.delay(afterAttempt: 4) == .seconds(5))
+    }
+}
+
+/// Liefert „alt“, bis ein 401 gemeldet wird, danach „neu“.
+private final class RenewingTokenProvider: TokenProviding {
+    private let current = Locked("alt")
+    func token() async throws -> String { current.value }
+    func tokenRejected(_ token: String) async -> Bool {
+        guard token == "alt" else { return false }
+        current.withLock { $0 = "neu" }
+        return true
     }
 }
